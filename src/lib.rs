@@ -2,6 +2,7 @@ pub mod asset_kind;
 pub mod clients;
 pub mod util;
 
+use std::io::ErrorKind;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::path::PathBuf;
@@ -14,6 +15,8 @@ use indicatif::ProgressBar;
 use indicatif::ProgressStyle;
 use new_vdf_parser::open_shortcuts_vdf;
 use new_vdf_parser::write_shortcuts_vdf;
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Map;
 use serde_json::Value;
 use steamlocate::SteamDir;
@@ -44,6 +47,10 @@ pub struct Args {
     /// Your SteamGridDB API key, required for first run
     #[arg(long)]
     pub api_key: Option<String>,
+
+    /// Override the steam directory, will get saved in config file.
+    #[arg(long)]
+    pub steam_path: Option<PathBuf>,
 
     /// Fetch official steam store assets
     #[arg(long, default_value_t = false)]
@@ -145,52 +152,98 @@ pub struct App {
     shortcuts_vdf: Value,
 }
 
-fn resolve_api_key(args_key: Option<&str>) -> anyhow::Result<String> {
-    let app_config_file = dirs::config_dir()
-        .ok_or_else(|| anyhow::anyhow!("Could not find device config folder"))?
-        .join("steamer")
-        .join("config.txt");
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct AppConfig {
+    api_key: Option<String>,
+    steam_directory: Option<PathBuf>,
+}
 
-    // If an api key was explicitly provided, overwrite the existing config file
-    if let Some(key) = args_key {
-        std::fs::create_dir_all(
-            app_config_file
-                .parent()
-                .expect("app config file path has parent dir"),
-        )?;
+impl AppConfig {
+    fn open_or_default(path: &Path) -> anyhow::Result<Self> {
+        let config_file: Self = match std::fs::read_to_string(path) {
+            Ok(contents) => toml::from_str(&contents)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => Self::default(),
+            Err(err) => anyhow::bail!("Failed to read config file: {err}"),
+        };
 
-        std::fs::write(&app_config_file, key)?;
+        if config_file.api_key.is_some() {
+            println!("Found stored API key at {}", path.display());
+        }
 
-        println!("API key stored - {}", app_config_file.display());
-
-        return Ok(key.to_string());
+        Ok(config_file)
     }
 
-    println!("Found stored API key - {}", app_config_file.display());
+    fn save(&self, path: &Path) -> anyhow::Result<()> {
+        // Create parent directories
+        if !path.exists() {
+            std::fs::create_dir_all(
+                path.parent()
+                    .ok_or_else(|| anyhow::anyhow!("Parent of config path not found"))?,
+            )?;
+        }
 
-    // Otherwise read it from config file, if present
-    let key = std::fs::read_to_string(app_config_file).map_err(|_| {
-        anyhow::anyhow!("API key was not found, please provide one with --api-key.")
-    })?;
-
-    Ok(key.trim().to_string())
+        let contents = toml::to_string_pretty(&self)?;
+        std::fs::write(path, contents)?;
+        println!("Config file saved at {}", path.display());
+        Ok(())
+    }
 }
 
 impl App {
+    #[expect(
+        clippy::useless_let_if_seq,
+        reason = "It's ugly to use let_if_seq here"
+    )]
     pub fn build(args: Args) -> anyhow::Result<Self> {
-        let api_key = resolve_api_key(args.api_key.as_deref())?;
+        let app_config_file_path = dirs::config_dir()
+            .ok_or_else(|| anyhow::anyhow!("Could not find device config path"))?
+            .join("steamer")
+            .join("config.toml");
 
-        let grid_client = SteamGridClient::new(&api_key)?;
+        let mut app_config = AppConfig::open_or_default(&app_config_file_path)?;
+        let mut config_needs_saving = false;
+
+        if let Some(ref api_key) = args.api_key {
+            app_config.api_key = Some(api_key.clone());
+            config_needs_saving = true;
+        }
+
+        if let Some(ref steam_directory) = args.steam_path {
+            app_config.steam_directory = Some(std::fs::canonicalize(steam_directory)?);
+            config_needs_saving = true;
+        }
+
+        let Some(ref api_key) = app_config.api_key else {
+            anyhow::bail!("No API key was found, provide one with --api-key.");
+        };
+
+        let grid_client = SteamGridClient::new(api_key)?;
         let steam_client = SteamClient::new()?;
 
-        let steam = steamlocate::locate()?;
-        println!("Found Steam directory - {}", steam.path().display());
+        let steam = if let Some(ref user_provided_path) = app_config.steam_directory {
+            let steam = steamlocate::SteamDir::from_dir(user_provided_path)?;
+            println!("Using overridden Steam path - {}", steam.path().display());
+            steam
+        } else {
+            let steam = steamlocate::locate()?;
+            println!("Using found Steam path - {}", steam.path().display());
+            steam
+        };
 
-        let paths = SteamPaths::locate(&steam)?;
+        let paths = SteamPaths::locate(&steam).map_err(|err| {
+            anyhow::anyhow!(
+                "Error opening Steam path: {err}\nTry manually overriding the steam directory with --steam-path."
+            )
+        })?;
+
         std::fs::create_dir_all(&paths.grid)?;
-        println!("Using Grid directory - {}", paths.grid.display());
+        println!("Using Grid path - {}", paths.grid.display());
 
         let shortcuts_vdf = open_shortcuts_vdf(&paths.shortcuts);
+
+        if config_needs_saving {
+            app_config.save(&app_config_file_path)?;
+        }
 
         Ok(Self {
             args,
@@ -371,7 +424,7 @@ impl App {
                 let assets = match self.grid_client.find_asset::<T>(id).await {
                     Ok(assets) => assets,
                     Err(err) if is_not_found(&err) => return Ok(None),
-                    Err(err) => return Err(err.into()),
+                    Err(err) => return Err(err),
                 };
 
                 Ok(assets.into_iter().next())
@@ -409,7 +462,7 @@ impl<T: AssetKind> Image<T> {
 
                 match std::fs::remove_file(&old_path) {
                     Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -583,6 +636,6 @@ struct IconUpdate {
 
 fn is_not_found(err: &anyhow::Error) -> bool {
     err.downcast_ref::<reqwest::Error>()
-        .and_then(|e| e.status())
+        .and_then(reqwest::Error::status)
         .is_some_and(|code| code == reqwest::StatusCode::NOT_FOUND)
 }

@@ -19,16 +19,8 @@
           rustc
           rust-analyzer
           rustfmt
-
+          clippy
         ];
-
-        # env.RUSTFLAGS = "-C link-args=-Wl,-rpath,${
-        #   pkgs.lib.makeLibraryPath [
-        #     pkgs.wayland
-        #     pkgs.vulkan-loader
-        #     pkgs.libxkbcommon
-        #   ]
-        # }";
       };
     };
 }

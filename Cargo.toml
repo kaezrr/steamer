@@ -24,6 +24,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 steamlocate = "2.1.0"
 tokio = { version = "1.52.2", features = ["macros", "rt-multi-thread"] }
+toml = "1.2.3"
 
 [lints.clippy]
 nursery = { level = "warn", priority = -1 }
